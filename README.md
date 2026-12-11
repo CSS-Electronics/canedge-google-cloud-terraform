@@ -93,6 +93,16 @@ Optional parameters:
 > [!NOTE]  
 > The deployment saves 2 service account keys in your input bucket root: `<id>-bigquery-user-account.json` (BigQuery user, e.g. for Grafana) and `<id>-programmatic-access-account.json` (programmatic access, e.g. AI agents: buckets, BigQuery queries and the function logs). You can delete them from the bucket after downloading them.
 
+#### Map only some devices
+
+By default, the table mapping function deletes all tables and maps the full data lake. To only re-map one or a few devices (e.g. new devices), call the function with a `devices` list in the request body. Their tables, the `devicemeta` table and new `aggregations` tables are updated, all other tables stay unchanged:
+
+```bash
+curl -X POST "YOUR_FUNCTION_URL" -H "Authorization: Bearer $(gcloud auth print-identity-token)" -H "Content-Type: application/json" -d '{"devices": ["2F6913DB", "3B912722"]}'
+```
+
+The list applies to that one request only: The Cloud Scheduler job (no request body) always runs a full mapping. Use a full mapping when many devices got new messages (e.g. a DBC update).
+
 ----------
 
 ## Troubleshooting

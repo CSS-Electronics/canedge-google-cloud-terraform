@@ -14,9 +14,53 @@ import pyarrow.parquet as pq
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+
+def parse_devices(value):
+    """Parse the optional 'devices' request value (list or comma/space separated string of 8-character device IDs)."""
+    items = value if isinstance(value, list) else re.split(r"[,;\s]+", str(value).strip())
+    devices = []
+    for item in items:
+        item = str(item).strip().upper()
+        if item and item not in devices:
+            devices.append(item)
+    invalid = [d for d in devices if not re.match(r"^[0-9A-F]{8}$", d)]
+    if invalid or not devices:
+        raise ValueError(f"Invalid devices value '{value}': Use 8-character device IDs, e.g. 2F6913DB,3B912722 "
+                         f"(invalid: {', '.join(invalid) or 'none given'})")
+    return devices
+
+
+def crawl(output_bucket, prefix=None):
+    """List the blobs (all, or below a prefix) to get all unique device_id/message and aggregations folders."""
+    prefixes = set()
+    devices = set()
+    agg_prefixes = set()  # For storing aggregations subfolders
+    for blob in output_bucket.list_blobs(prefix=prefix):
+        parts = blob.name.split('/')
+        if len(parts) >= 3:
+            top_prefix, message = parts[:2]
+
+            # Handle device IDs
+            if re.match(r"^[0-9A-F]{8}$", top_prefix):  # Ensure only valid device IDs
+                prefixes.add(f"{top_prefix}/{message}")
+                devices.add(top_prefix)
+
+            # Handle aggregations folder
+            elif top_prefix == "aggregations" and message != "devicemeta":  # devicemeta is handled separately
+                agg_prefixes.add(f"{top_prefix}/{message}")
+    return prefixes, devices, agg_prefixes
+
+
 @functions_framework.http
 def map_bigquery_tables(request):
     """HTTP Cloud Function to map tables in BigQuery based on parquet files in a bucket.
+
+    Mapping modes:
+    - Full (default, no devices in the request): Delete all tables and map every device and the aggregations/ folder
+    - Devices (JSON body {"devices": ["2F6913DB", "3B912722"]} or ?devices=2F6913DB,3B912722): Only re-map the tables
+      of these devices (+ their messages table), rebuild the devicemeta file and add aggregations tables that do not
+      exist yet. All other tables stay as they are. The devices apply to this one request only (e.g. Cloud Scheduler
+      runs without a body are full mappings)
     Args:
         request (flask.Request): The request object.
     Returns:
@@ -26,16 +70,28 @@ def map_bigquery_tables(request):
     bucket_output_name = os.environ.get('OUTPUT_BUCKET')
     bucket_input_name = os.environ.get('INPUT_BUCKET')
     dataset_id = os.environ.get('DATASET_ID')
-    
+
     # Log the start of execution
     logger.info(f"\n\nStarting BigQuery table mapping - will trawl bucket '{bucket_output_name}' to identify BigQuery tables based on the Parquet data lake structure")
-    
+
     if not bucket_output_name or not bucket_input_name or not dataset_id:
         return ({
             'status': 'error',
             'message': 'Missing required environment variables: OUTPUT_BUCKET, INPUT_BUCKET and/or DATASET_ID'
         }, 400)
-    
+
+    # Optional devices for this request only (devices mode)
+    body = request.get_json(silent=True) if request is not None else None
+    devices_value = (body.get('devices') if isinstance(body, dict) else None) or \
+        (request.args.get('devices') if request is not None else None)
+    try:
+        selected_devices = parse_devices(devices_value) if devices_value else None
+    except ValueError as e:
+        print(f"ERROR: {e}")
+        return ({'status': 'error', 'message': str(e)}, 400)
+    mapping_mode = "full" if selected_devices is None else f"devices {', '.join(selected_devices)}"
+    print(f"Mapping mode: {mapping_mode}")
+
     storage_client = storage.Client()
     client = bigquery.Client()
     
@@ -62,47 +118,67 @@ def map_bigquery_tables(request):
     project_id = client.project
     dataset_ref = client.dataset(dataset_id)
     
-    # Delete all existing tables in the dataset
-    logger.info(f"Deleting all existing tables in dataset {dataset_id}...")
-    deleted_count = 0
-    tables = list(client.list_tables(dataset_ref))  # List all tables
-    for table in tables:
-        try:
-            client.delete_table(table.reference)
-            logger.info(f"- Deleted table {table.table_id}")
-            results['deleted'].append({
-                'table_id': table.table_id
-            })
-            deleted_count += 1
-        except Exception as e:
-            logger.warning(f"Failed to delete table {table.table_id}: {e}")
-    
-    logger.info(f"Deleted {deleted_count} existing tables from dataset {dataset_id}")
-    
+    def delete_tables(tables):
+        deleted_count = 0
+        for table in tables:
+            try:
+                client.delete_table(table.reference)
+                logger.info(f"- Deleted table {table.table_id}")
+                results['deleted'].append({
+                    'table_id': table.table_id
+                })
+                deleted_count += 1
+            except Exception as e:
+                logger.warning(f"Failed to delete table {table.table_id}: {e}")
+        return deleted_count
 
-    
-    # Crawl the bucket to get all unique combinations of device_id and message
-    prefixes = set()
-    devices = set()
-    agg_prefixes = set()  # For storing aggregations subfolders
-    blobs = output_bucket.list_blobs()
-    for blob in blobs:
-        parts = blob.name.split('/')
-        if len(parts) >= 3:
-            top_prefix, message = parts[:2]
-            
-            # Handle device IDs
-            if re.match(r"^[0-9A-F]{8}$", top_prefix):  # Ensure only valid device IDs
-                prefixes.add(f"{top_prefix}/{message}")
-                devices.add(top_prefix)
-            
-            # Handle aggregations folder
-            elif top_prefix == "aggregations" and message != "devicemeta":  # devicemeta is handled separately
-                agg_prefixes.add(f"{top_prefix}/{message}")
+    if selected_devices is None:
+        # Delete all existing tables in the dataset
+        logger.info(f"Deleting all existing tables in dataset {dataset_id}...")
+        deleted_count = delete_tables(list(client.list_tables(dataset_ref)))
+        logger.info(f"Deleted {deleted_count} existing tables from dataset {dataset_id}")
+
+        # Crawl the bucket to get all unique combinations of device_id and message
+        prefixes, devices, agg_prefixes = crawl(output_bucket)
+        meta_devices = devices
+    else:
+        # Devices mode: The dataset must exist (a full mapping maps all other devices)
+        try:
+            client.get_dataset(dataset_ref)
+        except Exception as e:
+            message = f"Dataset {dataset_id} not found ({e}): Run a full mapping first (without devices)"
+            print(f"ERROR: {message}")
+            return ({'status': 'error', 'message': message}, 400)
+
+        # All device folders (for the devicemeta table), then the folders of the selected devices only
+        top_level = output_bucket.list_blobs(delimiter="/")
+        for _ in top_level:
+            pass
+        meta_devices = {p.rstrip("/") for p in top_level.prefixes if re.match(r"^[0-9A-F]{8}/$", p)}
+        prefixes, devices = set(), set()
+        for device_id in selected_devices:
+            if device_id not in meta_devices:
+                print(f"WARNING: No folder {device_id}/ in {bucket_output_name} (no Parquet files yet?) - nothing to "
+                      f"map for {device_id}")
+                continue
+            device_prefixes, device_ids, _ = crawl(output_bucket, f"{device_id}/")
+            prefixes |= device_prefixes
+            devices |= device_ids
+        if not devices:
+            print(f"Table mapping finished ({mapping_mode}): No device to map")
+            return {'status': 'success', 'message': 'No device to map', 'mode': mapping_mode, 'results': results}
+        _, _, agg_prefixes = crawl(output_bucket, "aggregations/")
+
+        # Delete the existing tables of the selected devices (aggregation tables that exist are kept below)
+        logger.info(f"Deleting the existing tables of {len(devices)} device(s) in dataset {dataset_id}...")
+        device_tables = [t for t in client.list_tables(dataset_ref)
+                         if any(t.table_id.startswith(f"tbl_{d}_") for d in devices)]
+        deleted_count = delete_tables(device_tables)
+        logger.info(f"Deleted {deleted_count} existing tables from dataset {dataset_id}")
 
     # Ensure meta Parquet files are always created before table mappings
     metadata_list = []
-    for device_id in devices:
+    for device_id in meta_devices:
         device_json_path = f"{device_id}/device.json"
         metaname = device_id.upper()
         
@@ -275,11 +351,12 @@ def map_bigquery_tables(request):
         except Conflict:
             print(f"- Aggregation table {table_id} already exists")
     
-    print("\nFinished creating external tables for all device/message combinations and aggregation subfolders, including messages and devicemeta tables.")
+    print(f"\nTable mapping finished ({mapping_mode}): Created external tables for the device/message combinations and new aggregation subfolders, including messages and devicemeta tables.")
     
     # Write error report to GCS if there were any failed Parquet files
     if failed_parquet_files:
         error_report = f"""Script execution time: {execution_time}
+Mapping mode: {mapping_mode}
 
 The following Parquet files were invalid, resulting in the corresponding tables not being created:
 """
@@ -305,5 +382,6 @@ To help troubleshoot this, you can create a local replication example (incl. the
     return {
         'status': 'success',
         'message': 'BigQuery tables mapped successfully',
+        'mode': mapping_mode,
         'results': results
     }
